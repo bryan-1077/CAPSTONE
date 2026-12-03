@@ -56,7 +56,8 @@ class SnapshotTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("tclsh"), "Tcl interpreter required")
 class PostRouteTclTests(unittest.TestCase):
     def block(self):
-        args = {name: 1 for name in inspect.signature(build_innovus_tcl).parameters}
+        args = {name: parameter.default if parameter.default is not inspect.Parameter.empty else 1
+                for name, parameter in inspect.signature(build_innovus_tcl).parameters.items()}
         args.update(top="top", netlist=Path("mapped.v"), lef_files=[], mmmc_file=Path("mmmc.tcl"),
                     outdir=Path("out"), site="site", routing_layers=["met1", "met2"],
                     filler_cells=[], stream_map=None, pwr_pins=[], gnd_pins=[], antenna_diode_cell=None,

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import math
 import re
 import shlex
 import shutil
@@ -604,6 +605,51 @@ def build_mmmc_tcl(sdc_path, timing_libs, qrc_tech, cap_table):
     ).format(sdc_part, lib_list, rc_line)
 
 
+def build_welltap_tcl(cell, interval, pwr_net, gnd_net):
+    """Insert fixed taps before placement; errors must stop implementation.
+
+    Use every row rather than checkerboarding so individual row well islands
+    receive contacts. The interval is a placement setting, not signoff evidence.
+    Kept self-contained in both runners because either can be copied to a server.
+    """
+    if cell is None:
+        return []
+    if not isinstance(cell, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", cell):
+        raise ValueError("Invalid welltap cell name")
+    if not math.isfinite(interval) or interval <= 0:
+        raise ValueError("Welltap interval must be finite and positive")
+    return [
+        "# BEGIN physical welltap insertion (before placement and PG routing)",
+        "set welltap_cell {%s}" % cell,
+        "set welltap_interval %s" % interval,
+        "if {[catch {",
+        "    set tap_master [dbGet -e -p head.libCells.name $welltap_cell]",
+        '    if {[llength $tap_master] == 0} {error "Welltap master $welltap_cell is missing from loaded LEFs"}',
+        "    addWellTap -cell $welltap_cell -cellInterval $welltap_interval -prefix WELLTAP_",
+        "    set tap_instances [dbGet -e -p2 top.insts.cell.name $welltap_cell]",
+        '    if {[llength $tap_instances] == 0} {error "addWellTap inserted no $welltap_cell instances"}',
+        "    set tap_report [open $REPORTS_DIR/welltap_instances.rpt w]",
+        '    puts $tap_report "Cell: $welltap_cell"',
+        '    puts $tap_report "Interval (um): $welltap_interval"',
+        '    puts $tap_report "Instances: [llength $tap_instances]"',
+        "    foreach tap $tap_instances {",
+        "        dbSet $tap.pStatus fixed",
+        '        puts $tap_report "[dbGet $tap.name] [dbGet $tap.pt] [dbGet $tap.orient] [dbGet $tap.pStatus]"',
+        "    }",
+        "    close $tap_report",
+        "    verifyWellTap -cells [list $welltap_cell] -rule $welltap_interval -report $REPORTS_DIR/welltap_spacing.rpt",
+        "    globalNetConnect {%s} -type pgpin -pin VPWR -inst WELLTAP_*" % pwr_net,
+        "    globalNetConnect {%s} -type pgpin -pin VGND -inst WELLTAP_*" % gnd_net,
+        "    applyGlobalNets",
+        '    puts "INFO: inserted [llength $tap_instances] fixed welltaps; spacing report: $REPORTS_DIR/welltap_spacing.rpt"',
+        "} welltap_err]} {",
+        '    puts "ERROR: physical welltap insertion failed: $welltap_err"',
+        "    exit 2",
+        "}",
+        "# END physical welltap insertion",
+    ]
+
+
 def build_innovus_tcl(
     top,
     netlist,
@@ -634,6 +680,8 @@ def build_innovus_tcl(
     tiehi_net,
     tielo_net,
     screenshots=False,
+    welltap_cell="sky130_fd_sc_hd__tapvpwrvgnd_1",
+    welltap_interval=14.0,
 ):
     results_dir = "$OUTDIR/results"
     reports_dir = "$OUTDIR/reports"
@@ -847,6 +895,7 @@ def build_innovus_tcl(
         )
     )
     lines.append("")
+    lines.extend(build_welltap_tcl(welltap_cell, welltap_interval, pwr_net, gnd_net))
     for pin in pwr_pins:
         lines.append('puts "INFO: globalNetConnect {0} <- {1}"'.format(pwr_net, pin))
         lines.append("globalNetConnect {0} -type pgpin -pin {1} -inst *".format(pwr_net, pin))
@@ -928,7 +977,11 @@ def build_innovus_tcl(
         "if {[catch {sroute -connect {corePin floatingStripe} -nets { %s %s }} sroute_err]} {"
         % (pwr_net, gnd_net)
     )
-    lines.append('    puts "WARN: sroute reported: $sroute_err"')
+    if welltap_cell is not None:
+        lines.append('    puts "ERROR: power routing for welltap-enabled build failed: $sroute_err"')
+        lines.append("    exit 2")
+    else:
+        lines.append('    puts "WARN: sroute reported: $sroute_err"')
     lines.append("} else {")
     lines.append('    puts "INFO: sroute complete"')
     lines.append("}")
@@ -1178,6 +1231,8 @@ def write_tcl(
     tiehi_net,
     tielo_net,
     screenshots=False,
+    welltap_cell="sky130_fd_sc_hd__tapvpwrvgnd_1",
+    welltap_interval=14.0,
 ):
     txt = build_innovus_tcl(
         top=top,
@@ -1208,6 +1263,8 @@ def write_tcl(
         antenna_diode_cell=antenna_diode_cell,
         tiehi_net=tiehi_net,
         tielo_net=tielo_net,
+        welltap_cell=welltap_cell,
+        welltap_interval=welltap_interval,
         screenshots=screenshots,
     )
     write_text(tcl_path, txt)
@@ -1582,6 +1639,12 @@ def main():
     parser.add_argument("--stripe-offset", type=float, default=10.0)
     parser.add_argument("--no-cts", action="store_true")
     parser.add_argument("--no-filler", action="store_true")
+    parser.add_argument("--welltap-cell", default="sky130_fd_sc_hd__tapvpwrvgnd_1",
+                        help="Physical welltap master with VPWR/VGND rail pins.")
+    parser.add_argument("--welltap-interval", type=float, default=14.0,
+                        help="Tap insertion interval in microns on every row (default: 14). Validate against the installed PDK.")
+    parser.add_argument("--no-welltap", action="store_true",
+                        help="Explicitly disable physical welltap insertion (not suitable for body-connected SKY130 LVS).")
     parser.add_argument("--antenna-diode-cell", default="sky130_fd_sc_hd__diode_2")
     parser.add_argument("--tiehi-net", default=None)
     parser.add_argument("--tielo-net", default=None)
@@ -1595,6 +1658,11 @@ def main():
     parser.add_argument("--screenshot-source-build",
                         help="Explicit ancestor build for missing floorplan/placement checkpoints; routing stays local.")
     args = parser.parse_args()
+
+    if not math.isfinite(args.welltap_interval) or args.welltap_interval <= 0:
+        parser.error("--welltap-interval must be finite and positive")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.welltap_cell):
+        parser.error("--welltap-cell must be a library cell identifier")
 
     if args.screenshot_timeout <= 0:
         parser.error("--screenshot-timeout must be positive")
@@ -1740,6 +1808,8 @@ def main():
         antenna_diode_cell=args.antenna_diode_cell,
         tiehi_net=tiehi_net,
         tielo_net=tielo_net,
+        welltap_cell=None if args.no_welltap else args.welltap_cell,
+        welltap_interval=args.welltap_interval,
         screenshots=args.screenshots != "off",
     )
 

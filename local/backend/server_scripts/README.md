@@ -1,12 +1,61 @@
 This directory contains the user's supplied server Innovus runner with automatic
-checkpoint screenshot export added. It preserves the supplied script's physical
-design behavior. The newer runner in `../probes/run_innovus_GDSII_universal.py`
+checkpoint screenshot export and physical welltap insertion added.
+The newer runner in `../probes/run_innovus_GDSII_universal.py`
 has the same screenshot support and retains its existing timing and physical
 verification features.
 
 Copy `run_innovus_GDSII_universal.py` from this directory to the server to update
 the supplied standalone script. For runs launched through this repository's
 backend, its orchestrator uploads the runner from `probes/` instead.
+
+## Physical welltap insertion and verification handoff
+
+Both runners now insert `sky130_fd_sc_hd__tapvpwrvgnd_1` after `floorPlan`,
+before placement and power routing. Taps are placed on every row, fixed against
+movement, and their VPWR/VGND rails are explicitly mapped to the configured
+power/ground nets. The existing VPB/VNB global mappings remain in effect for
+standard cells. Tap insertion creates the physical body contacts that net-name
+mapping alone cannot create.
+
+The default `--welltap-interval 14` is in microns, following the
+[OpenROAD SKY130 HD tap configuration](https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts/blob/master/flow/platforms/sky130hd/tapcell.tcl).
+The Innovus flow uses every row rather than checkerboarding. This is a starting
+placement setting; confirm coverage, row ends, and spacing against the installed
+PDK and the extracted layout. `--welltap-cell NAME` selects another master with
+VPWR/VGND rail pins. `--no-welltap` explicitly disables insertion for other flows;
+leave insertion enabled for the SKY130 body-connection fix.
+
+For the November 29 correction, use the updated **`probes/` runner** on the EDA
+server (it also merges standard-cell GDS libraries into the final GDS). Reuse the
+November 29 mapped inputs, SDC, PDK, and all implementation options, but specify
+a new, unused output directory. For example, replacing these example paths:
+
+```bash
+python3 run_innovus_GDSII_universal.py \
+  --mappeddir /path/to/nov29/build_mapped \
+  --outdir /path/to/new/build_GDSII_nov29_welltaps \
+  --welltap-cell sky130_fd_sc_hd__tapvpwrvgnd_1 \
+  --welltap-interval 14
+```
+
+Run the full floorplan/place/route flow. A timing ECO or physical-repair restore
+of the old routed database does not retrofit taps; those paths retain the
+checkpoint's existing physical cells. Preserve the original build and reports.
+
+Review `reports/welltap_instances.rpt` for a nonzero count and fixed instance
+locations/orientations, and `reports/welltap_spacing.rpt` for the Innovus
+`verifyWellTap` results. Missing loaded masters, zero tap instances, tap command
+errors, and initial power-routing command errors stop a tap-enabled build.
+A successful command is not proof of spacing or physical connectivity: inspect
+the spacing report and confirm the exported DEF contains the taps and the merged
+GDS contains their contact geometry. The runner's tap reports are not LVS results.
+
+Send the new `results/<top>.gds`, `results/<top>.def`, and matching
+`results/<top>_postroute.v` to verification with the new run's reports. Rerun DRC,
+setup and hold STA, and Magic/Netgen LVS using Agent 5's existing validated
+power-net/label handling. Check that the disconnected VPB/VNB networks disappear;
+do not require the old exact net/device counts after physical-cell insertion.
+No build, signoff run, or Agent 5 change is performed by this source update.
 
 Run on the server using the usual arguments:
 
